@@ -1,0 +1,9 @@
+k = 21
+prefix = "test_checkpoint_run/output"
+processes = 1
+[kmc]
+memory = 2
+processes = 1
+[fasta]
+g1 = "test_checkpoint_run/genomes/g1.fa"
+g2 = "test_checkpoint_run/genomes/g2.fa"

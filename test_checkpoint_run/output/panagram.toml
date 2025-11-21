@@ -1,0 +1,33 @@
+prefix = "test_checkpoint_run/output"
+k = 21
+processes = 1
+lowres_step = 100
+chr_bin_kbp = 200
+gff_gene_types = [ "gene",]
+gff_anno_types = []
+anchor_genomes = [ "g1", "g2",]
+anchor_only = false
+use_existing_anchors = true
+anno_only = false
+resume = true
+skip_kmc_agg = true
+skip_chr_summaries = true
+skip_gff = true
+skip_mash = true
+use_existing = 1
+threads = 1
+memory = 1
+
+[kmc]
+memory = 2
+processes = 1
+threads = 1
+use_existing = true
+
+[fasta]
+g1 = "test_checkpoint_run/genomes/g1.fa"
+g2 = "test_checkpoint_run/genomes/g2.fa"
+
+[fastq]
+
+[gff]

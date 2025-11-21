@@ -1,0 +1,1 @@
+test_checkpoint_run/genomes/g2.fa	test_checkpoint_run/genomes/g1.fa	0.123048	1.20618e-20	2/51
