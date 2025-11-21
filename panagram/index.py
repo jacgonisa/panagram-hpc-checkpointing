@@ -84,7 +84,19 @@ class Index:
     #Only perform annotaion
     anno_only: bool = field(default=False, action="store_true")
 
-    kmc: KMC = KMC()
+    # HPC Checkpointing flags - skip stages if checkpoint files exist
+    resume: bool = field(default=False, action="store_true",
+        help="Resume from checkpoints - enables all skip flags")
+    skip_kmc_agg: bool = field(default=False, action="store_true",
+        help="Skip KMC aggregation if bitvec files exist")
+    skip_chr_summaries: bool = field(default=False, action="store_true",
+        help="Skip chromosome summaries if chrs.csv and bins file exist")
+    skip_gff: bool = field(default=False, action="store_true",
+        help="Skip GFF processing if annotation files exist")
+    skip_mash: bool = field(default=False, action="store_true",
+        help="Skip Mash distance computation if genome_dist.tsv exists")
+
+    kmc: KMC = field(default_factory=KMC)
 
     fasta: dict = field(default_factory=dict,help=argparse.SUPPRESS)
     fastq: dict = field(default_factory=dict,help=argparse.SUPPRESS)
@@ -258,8 +270,64 @@ class Index:
         })
 
         self._occ_idx = pd.RangeIndex(1, self.ngenomes+1)
-        self._total_occ_idx = pd.MultiIndex.from_product([["total"], self._occ_idx]) 
-        self._gene_occ_idx = pd.MultiIndex.from_product([["gene"], self._occ_idx])  
+        self._total_occ_idx = pd.MultiIndex.from_product([["total"], self._occ_idx])
+        self._gene_occ_idx = pd.MultiIndex.from_product([["gene"], self._occ_idx])
+
+    # ============== HPC CHECKPOINTING METHODS ==============
+
+    def checkpoint_kmc_agg_exists(self) -> bool:
+        """Check if KMC aggregation checkpoint files exist"""
+        expected_count = int(np.ceil(self.ngenomes / 32.0))
+        for i in range(expected_count):
+            pre = os.path.exists(f"{self.bitvec_dir}/{i}.kmc_pre")
+            suf = os.path.exists(f"{self.bitvec_dir}/{i}.kmc_suf")
+            if not (pre and suf):
+                return False
+        return True
+
+    def checkpoint_chr_summaries_exists(self) -> bool:
+        """Check if chromosome summaries checkpoint files exist"""
+        chrs_csv = os.path.exists(f"{self.prefix}/chrs.csv")
+        bins_file = os.path.exists(self.chr_bins_fname)
+        if not (chrs_csv and bins_file):
+            return False
+        # Verify chrs.csv has occurrence columns
+        try:
+            df = pd.read_csv(f"{self.prefix}/chrs.csv")
+            has_occs = any(col.startswith("total_occ_") for col in df.columns)
+            return has_occs
+        except:
+            return False
+
+    def checkpoint_gff_exists(self, genome) -> bool:
+        """Check if GFF processing checkpoint files exist for a genome"""
+        gene_bgz = os.path.join(self.anno_dir, f"{genome}.gene.bed.bgz")
+        gene_csi = gene_bgz + ".csi"
+        return os.path.exists(gene_bgz) and os.path.exists(gene_csi)
+
+    def checkpoint_all_gff_exists(self) -> bool:
+        """Check if all GFF processing is complete"""
+        if not hasattr(self, 'gff') or len(self.gff) == 0:
+            return True
+        for genome in self.gff.keys():
+            if not self.checkpoint_gff_exists(genome):
+                return False
+        return True
+
+    def checkpoint_mash_exists(self) -> bool:
+        """Check if Mash distance checkpoint file exists"""
+        return os.path.exists(self.genome_dist_fname)
+
+    def print_checkpoint_status(self):
+        """Print status of all checkpoints"""
+        print("=== Checkpoint Status ===")
+        print(f"  KMC aggregation: {'✓' if self.checkpoint_kmc_agg_exists() else '✗'}")
+        print(f"  Chr summaries:   {'✓' if self.checkpoint_chr_summaries_exists() else '✗'}")
+        print(f"  GFF processing:  {'✓' if self.checkpoint_all_gff_exists() else '✗'}")
+        print(f"  Mash distances:  {'✓' if self.checkpoint_mash_exists() else '✗'}")
+        print("=========================")
+
+    # ============== END CHECKPOINTING METHODS ==============
 
     def _run_mash(self):
         mash_files = list()
@@ -288,6 +356,17 @@ class Index:
         return os.path.join(self.prefix, "genome_dist.tsv")
 
     def write(self):
+        # Handle --resume flag (enables all checkpoint skipping)
+        if self.resume:
+            print("=== RESUME MODE: Enabling all checkpoint skipping ===")
+            self.skip_kmc_agg = True
+            self.skip_chr_summaries = True
+            self.skip_gff = True
+            self.skip_mash = True
+            # Also enable existing checkpoint flags
+            self.kmc.use_existing = True
+            self.use_existing_anchors = True
+
         genomes = list()
         self.genome_ids = dict()
         self.genome_files = pd.DataFrame({
@@ -332,14 +411,20 @@ class Index:
             self.chrs = pd.concat(genomes).set_index(["genome", "chr"])
             self._init_genomes()
             #self.chrs.to_csv(f"{self.prefix}/chrs.csv")
-            self._write_chrs()
+            # Only write fresh chrs.csv if NOT resuming with existing checkpoint
+            if not (self.skip_chr_summaries and self.checkpoint_chr_summaries_exists()):
+                self._write_chrs()
 
         if self.anchor_only or self.anno_only:
             pre = f""
             suf = ".kmc_pre"
             bitvec_dbs = [f"{self.bitvec_dir}/{i}" for i in range(self.kmc_bitvec_count)]
-            #[f[:-len(suf)] 
+            #[f[:-len(suf)]
             #    for f in glob.glob(f"{self.bitvec_dir}/*{suf}")]
+
+        elif self.skip_kmc_agg and self.checkpoint_kmc_agg_exists():
+            print("=== CHECKPOINT: Skipping KMC aggregation (bitvec files exist) ===")
+            bitvec_dbs = [f"{self.bitvec_dir}/{i}" for i in range(self.kmc_bitvec_count)]
 
         else:
             bitvec_dbs = self._run_kmc()
@@ -363,51 +448,69 @@ class Index:
             name : KmerBitmap(self.params, name, "r", self.chrs) for name in self.anchor_genomes
         }
 
-        print("Computing chromosome summaries")
-        self.chrs[self._total_occ_idx] = 0
-        self.chrs[self._gene_occ_idx] = 0
+        # Check if we should skip chromosome summaries
+        if self.skip_chr_summaries and self.checkpoint_chr_summaries_exists():
+            print("=== CHECKPOINT: Skipping chromosome summaries (checkpoint exists) ===")
+            # Reload the existing chrs.csv to get occurrence data
+            self._load_chrs()
+        else:
+            print("Computing chromosome summaries")
+            self.chrs[self._total_occ_idx] = 0
+            self.chrs[self._gene_occ_idx] = 0
 
-        chr_bins_out = open(self.chr_bins_fname, "wb")
-        #bin_coords = list()
-        #chr_bin_occs = list()
+            chr_bins_out = open(self.chr_bins_fname, "wb")
+            #bin_coords = list()
+            #chr_bin_occs = list()
 
-        prev_genome = None
-        for (genome,chrom),size in self.chrs["size"].items():
-            if size == 0: 
-                continue
+            prev_genome = None
+            for (genome,chrom),size in self.chrs["size"].items():
+                if size == 0:
+                    continue
 
-            if genome != prev_genome:
-                prev_genome = genome
+                if genome != prev_genome:
+                    prev_genome = genome
 
-            occs = self.query_bitmap(genome,chrom,0,size,100).sum(axis=1)
-            chr_counts = self.count_occs(occs)
-            self.chrs.loc[(genome,chrom), self._total_occ_idx] = chr_counts
+                occs = self.query_bitmap(genome,chrom,0,size,100).sum(axis=1)
+                chr_counts = self.count_occs(occs)
+                self.chrs.loc[(genome,chrom), self._total_occ_idx] = chr_counts
 
-            coords = self.chr_bin_coords(genome,chrom)
+                coords = self.chr_bin_coords(genome,chrom)
 
-            for i,c in coords.iterrows():
-                st = c["start"] // self.lowres_step
-                en = c["end"] // self.lowres_step
-                bin_counts = self.count_occs(occs[st:en])
-                chr_bins_out.write(bin_counts.tobytes())
+                for i,c in coords.iterrows():
+                    st = c["start"] // self.lowres_step
+                    en = c["end"] // self.lowres_step
+                    bin_counts = self.count_occs(occs[st:en])
+                    chr_bins_out.write(bin_counts.tobytes())
 
-        chr_bins_out.close()
+            chr_bins_out.close()
 
-        #self.chrs.to_csv(f"{self.prefix}/chrs.csv")
-        self._write_chrs()
+            #self.chrs.to_csv(f"{self.prefix}/chrs.csv")
+            self._write_chrs()
 
-        print("Computing mash distance")
-        self._run_mash()
+        # Check if we should skip Mash
+        if self.skip_mash and self.checkpoint_mash_exists():
+            print("=== CHECKPOINT: Skipping Mash distance (checkpoint exists) ===")
+        else:
+            print("Computing mash distance")
+            self._run_mash()
 
         if "gff" in self.genome_files.columns:
 
             if self.gff_anno_types is None:
                 self.all_anno_types = pd.Index([])
 
-            print("Computing gene summaries")
-            for g in self.genomes:
-                print(g)
-                self._load_gffs(g)
+            # Check if we should skip GFF processing
+            if self.skip_gff and self.checkpoint_all_gff_exists():
+                print("=== CHECKPOINT: Skipping GFF processing (checkpoint exists) ===")
+            else:
+                print("Computing gene summaries")
+                for g in self.genomes:
+                    # Skip individual genomes that are already processed
+                    if self.skip_gff and self.checkpoint_gff_exists(g):
+                        print(f"  Skipping {g} (already processed)")
+                        continue
+                    print(g)
+                    self._load_gffs(g)
 
             if self.gff_anno_types is None:
                 self.gff_anno_types = list(self.all_anno_types)
